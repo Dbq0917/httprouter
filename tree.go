@@ -154,8 +154,9 @@ walk:
 
 				// Check if the wildcard matches
 				if len(path) >= len(n.path) && n.path == path[:len(n.path)] &&
-					// Adding a child to a catchAll is not possible
-					n.nType != catchAll &&
+					// Adding a child to a catchAll is not possible, but
+					// re-registering the very same catchAll is
+					(n.nType != catchAll || n.path == path) &&
 					// Check for longer wildcard, e.g. :name and :names
 					(len(n.path) >= len(path) || path[len(n.path)] == '/') {
 					continue walk
@@ -205,12 +206,109 @@ walk:
 			return
 		}
 
-		// Otherwise add handle to current node
-		if n.handle != nil {
-			panic("a handle is already registered for path '" + fullPath + "'")
-		}
+		// Otherwise add handle to current node.
+		// If a handle is already registered for this exact path, it is
+		// replaced. This allows re-registering routes (e.g. when reloading
+		// a plugin) without panicking.
 		n.handle = handle
 		return
+	}
+}
+
+// removeRoute removes the handle registered for the given path and prunes
+// nodes which became empty, including their entries in the parents' indices.
+// It returns true if a handle was registered for the path.
+// Not concurrency-safe!
+func (n *node) removeRoute(path string) bool {
+	// Remember the path taken down the tree so empty nodes can be pruned
+	// bottom-up afterwards. parents[i] is the parent of the node at depth
+	// i+1, reached via the child at position childPos[i].
+	var parents []*node
+	var childPos []int
+
+walk:
+	for {
+		prefix := n.path
+		if len(path) > len(prefix) {
+			if path[:len(prefix)] != prefix {
+				return false
+			}
+			path = path[len(prefix):]
+
+			if !n.wildChild {
+				idxc := path[0]
+
+				// '/' after param
+				if n.nType == param && idxc == '/' && len(n.children) == 1 {
+					parents = append(parents, n)
+					childPos = append(childPos, 0)
+					n = n.children[0]
+					continue walk
+				}
+
+				// Check if a child with the next path byte exists
+				for i, c := range []byte(n.indices) {
+					if c == idxc {
+						parents = append(parents, n)
+						childPos = append(childPos, i)
+						n = n.children[i]
+						continue walk
+					}
+				}
+
+				return false
+			}
+
+			// Wildcard child (param or catchAll)
+			parents = append(parents, n)
+			childPos = append(childPos, 0)
+			n = n.children[0]
+			continue walk
+		}
+
+		if path != prefix {
+			return false
+		}
+
+		// We should have reached the node containing the handle
+		if n.handle == nil {
+			return false
+		}
+		n.handle = nil
+
+		// Walk back up to the root, updating priorities and pruning nodes
+		// which are now empty. A node can be dropped once it holds no
+		// handle and no children.
+		loss := uint32(1) // the handle n just lost
+		for {
+			n.priority -= loss
+			if len(parents) == 0 {
+				break
+			}
+
+			parent := parents[len(parents)-1]
+			pos := childPos[len(childPos)-1]
+			parents = parents[:len(parents)-1]
+			childPos = childPos[:len(childPos)-1]
+
+			if len(n.children) == 0 && n.handle == nil {
+				// Prune n: the subtree sum of the parent shrinks by n's
+				// whole (old) priority
+				parent.children = append(parent.children[:pos], parent.children[pos+1:]...)
+				if parent.wildChild {
+					// The removed child was a wildcard, which is not
+					// tracked in the indices
+					parent.wildChild = false
+				} else {
+					parent.indices = parent.indices[:pos] + parent.indices[pos+1:]
+				}
+				loss += n.priority
+			}
+
+			n = parent
+		}
+
+		return true
 	}
 }
 

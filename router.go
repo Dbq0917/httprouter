@@ -136,6 +136,10 @@ func (ps Params) MatchedRoutePath() string {
 // Router is a http.Handler which can be used to dispatch requests to different
 // handler functions via configurable routes
 type Router struct {
+	// mu guards the route trees. Lookups (ServeHTTP, Lookup) take a read
+	// lock, registration changes (Handle, Remove) take the write lock, so
+	// concurrent requests never observe a half-modified tree.
+	mu    sync.RWMutex
 	trees map[string]*node
 
 	paramsPool sync.Pool
@@ -289,6 +293,9 @@ func (r *Router) DELETE(path string, handle Handle) {
 // This function is intended for bulk loading and to allow the usage of less
 // frequently used, non-standardized or custom methods (e.g. for internal
 // communication with a proxy).
+//
+// Registering a handle for a method and path combination which is already
+// registered replaces the previously registered handle.
 func (r *Router) Handle(method, path string, handle Handle) {
 	varsCount := uint16(0)
 
@@ -306,6 +313,9 @@ func (r *Router) Handle(method, path string, handle Handle) {
 		varsCount++
 		handle = r.saveMatchedRoutePath(path, handle)
 	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
 	if r.trees == nil {
 		r.trees = make(map[string]*node)
@@ -333,6 +343,37 @@ func (r *Router) Handle(method, path string, handle Handle) {
 			return &ps
 		}
 	}
+}
+
+// Remove unregisters the handle for the given method and path. The path must
+// be the exact path the handle was registered with, including any wildcards
+// (e.g. "/user/:name"). Nodes which are left without any registered handles
+// are pruned from the tree, so sibling routes with a common prefix keep
+// matching as before. It is safe to call Remove while other requests are
+// being served.
+//
+// Remove returns true if a handle was registered for the method and path.
+func (r *Router) Remove(method, path string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	root := r.trees[method]
+	if root == nil {
+		return false
+	}
+
+	if !root.removeRoute(path) {
+		return false
+	}
+
+	// If the tree is empty now, drop it entirely so the method disappears
+	// from the allowed methods as well
+	if root.handle == nil && len(root.children) == 0 {
+		delete(r.trees, method)
+		r.globalAllowed = r.allowed("*", "")
+	}
+
+	return true
 }
 
 // Handler is an adapter which allows the usage of an http.Handler as a
@@ -392,6 +433,8 @@ func (r *Router) recv(w http.ResponseWriter, req *http.Request) {
 // values. Otherwise the third return value indicates whether a redirection to
 // the same path with an extra / without the trailing slash should be performed.
 func (r *Router) Lookup(method, path string) (Handle, Params, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	if root := r.trees[method]; root != nil {
 		handle, ps, tsr := root.getValue(path, r.getParams)
 		if handle == nil {
@@ -406,6 +449,8 @@ func (r *Router) Lookup(method, path string) (Handle, Params, bool) {
 	return nil, nil, false
 }
 
+// allowed returns the allowed methods for the given path.
+// The caller must hold at least a read lock on r.mu.
 func (r *Router) allowed(path, reqMethod string) (allow string) {
 	allowed := make([]string, 0, 9)
 
@@ -467,8 +512,10 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	path := req.URL.Path
 
+	r.mu.RLock()
 	if root := r.trees[req.Method]; root != nil {
 		if handle, ps, tsr := root.getValue(path, r.getParams); handle != nil {
+			r.mu.RUnlock()
 			if ps != nil {
 				handle(w, req, *ps)
 				r.putParams(ps)
@@ -490,6 +537,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				} else {
 					req.URL.Path = path + "/"
 				}
+				r.mu.RUnlock()
 				http.Redirect(w, req, req.URL.String(), code)
 				return
 			}
@@ -502,6 +550,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				)
 				if found {
 					req.URL.Path = fixedPath
+					r.mu.RUnlock()
 					http.Redirect(w, req, req.URL.String(), code)
 					return
 				}
@@ -513,6 +562,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		// Handle OPTIONS requests
 		if allow := r.allowed(path, http.MethodOptions); allow != "" {
 			w.Header().Set("Allow", allow)
+			r.mu.RUnlock()
 			if r.GlobalOPTIONS != nil {
 				r.GlobalOPTIONS.ServeHTTP(w, req)
 			}
@@ -521,6 +571,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	} else if r.HandleMethodNotAllowed { // Handle 405
 		if allow := r.allowed(path, req.Method); allow != "" {
 			w.Header().Set("Allow", allow)
+			r.mu.RUnlock()
 			if r.MethodNotAllowed != nil {
 				r.MethodNotAllowed.ServeHTTP(w, req)
 			} else {
@@ -532,6 +583,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
+	r.mu.RUnlock()
 
 	// Handle 404
 	if r.NotFound != nil {

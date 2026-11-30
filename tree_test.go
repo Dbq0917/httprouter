@@ -277,12 +277,13 @@ func TestTreeDupliatePath(t *testing.T) {
 			t.Fatalf("panic inserting route '%s': %v", route, recv)
 		}
 
-		// Add again
+		// Add again: re-registering the same path must not panic, the
+		// existing handle is replaced
 		recv = catchPanic(func() {
-			tree.addRoute(route, nil)
+			tree.addRoute(route, fakeHandler(route))
 		})
-		if recv == nil {
-			t.Fatalf("no panic while inserting duplicate route '%s", route)
+		if recv != nil {
+			t.Fatalf("panic while re-registering duplicate route '%s': %v", route, recv)
 		}
 	}
 
@@ -295,6 +296,170 @@ func TestTreeDupliatePath(t *testing.T) {
 		{"/search/someth!ng+in+ünìcodé", false, "/search/:query", Params{Param{"query", "someth!ng+in+ünìcodé"}}},
 		{"/user_gopher", false, "/user_:name", Params{Param{"name", "gopher"}}},
 	})
+}
+
+func TestTreeRemove(t *testing.T) {
+	tree := &node{}
+
+	routes := [...]string{
+		"/",
+		"/doc/",
+		"/doc/code",
+		"/doc/about/",
+		"/search/:query",
+		"/search/",
+		"/src/*filepath",
+		"/user_:name",
+		"/user_:name/profile",
+	}
+	for _, route := range routes {
+		recv := catchPanic(func() {
+			tree.addRoute(route, fakeHandler(route))
+		})
+		if recv != nil {
+			t.Fatalf("panic inserting route '%s': %v", route, recv)
+		}
+	}
+
+	checkRequests(t, tree, testRequests{
+		{"/", false, "/", nil},
+		{"/doc/", false, "/doc/", nil},
+		{"/doc/code", false, "/doc/code", nil},
+		{"/doc/about/", false, "/doc/about/", nil},
+		{"/search/gopher", false, "/search/:query", Params{Param{"query", "gopher"}}},
+		{"/search/", false, "/search/", nil},
+		{"/src/some/file.png", false, "/src/*filepath", Params{Param{"filepath", "/some/file.png"}}},
+		{"/user_gopher", false, "/user_:name", Params{Param{"name", "gopher"}}},
+		{"/user_gopher/profile", false, "/user_:name/profile", Params{Param{"name", "gopher"}}},
+	})
+	checkPriorities(t, tree)
+
+	findChild := func(n *node, c byte) *node {
+		for i, ic := range []byte(n.indices) {
+			if ic == c {
+				return n.children[i]
+			}
+		}
+		return nil
+	}
+
+	// Removing routes which were never registered must fail
+	for _, route := range []string{
+		"/never/registered",
+		"/doc/code/x",
+		"/doc",
+		"/search/:query/x",
+		"/user_:name/unknown",
+	} {
+		if tree.removeRoute(route) {
+			t.Errorf("removal of unregistered route '%s' succeeded", route)
+		}
+	}
+
+	// Remove a static leaf route, siblings with a common prefix must
+	// keep matching
+	if !tree.removeRoute("/doc/code") {
+		t.Fatal("removal of route '/doc/code' failed")
+	}
+	checkRequests(t, tree, testRequests{
+		{"/doc/code", true, "", nil},
+		{"/doc/", false, "/doc/", nil},
+		{"/doc/about/", false, "/doc/about/", nil},
+	})
+	checkPriorities(t, tree)
+
+	// Removing the same route twice must fail
+	if tree.removeRoute("/doc/code") {
+		t.Fatal("removal of already removed route '/doc/code' succeeded")
+	}
+
+	// Remove a param route
+	if !tree.removeRoute("/search/:query") {
+		t.Fatal("removal of route '/search/:query' failed")
+	}
+	checkRequests(t, tree, testRequests{
+		{"/search/gopher", true, "", nil},
+		{"/search/", false, "/search/", nil},
+	})
+	checkPriorities(t, tree)
+
+	// Remove a catch-all route
+	if !tree.removeRoute("/src/*filepath") {
+		t.Fatal("removal of route '/src/*filepath' failed")
+	}
+	checkRequests(t, tree, testRequests{
+		{"/src/some/file.png", true, "", nil},
+	})
+	checkPriorities(t, tree)
+
+	// Remove a param route whose param node has a child. The child route
+	// must keep matching.
+	if !tree.removeRoute("/user_:name") {
+		t.Fatal("removal of route '/user_:name' failed")
+	}
+	checkRequests(t, tree, testRequests{
+		{"/user_gopher", true, "", Params{Param{"name", "gopher"}}},
+		{"/user_gopher/profile", false, "/user_:name/profile", Params{Param{"name", "gopher"}}},
+	})
+	checkPriorities(t, tree)
+
+	// The node for '/doc/' must have lost the children and indices of the
+	// removed routes
+	doc := findChild(tree, 'd')
+	if doc == nil || doc.path != "doc/" {
+		t.Fatalf("node for '/doc/' not found, got %+v", doc)
+	}
+	if !tree.removeRoute("/doc/about/") {
+		t.Fatal("removal of route '/doc/about/' failed")
+	}
+	if doc.indices != "" || len(doc.children) != 0 {
+		t.Errorf("node for '/doc/' still has children: indices='%s' children=%d", doc.indices, len(doc.children))
+	}
+	checkRequests(t, tree, testRequests{
+		{"/doc/about/", true, "", nil},
+		{"/doc/", false, "/doc/", nil},
+	})
+	checkPriorities(t, tree)
+
+	// Remove the remaining routes. The tree must be empty afterwards.
+	for _, route := range []string{
+		"/",
+		"/doc/",
+		"/search/",
+		"/user_:name/profile",
+	} {
+		if !tree.removeRoute(route) {
+			t.Fatalf("removal of route '%s' failed", route)
+		}
+	}
+	checkRequests(t, tree, testRequests{
+		{"/", true, "", nil},
+		{"/doc/", true, "", nil},
+		{"/search/", true, "", nil},
+		{"/user_gopher/profile", true, "", nil},
+	})
+	if tree.handle != nil || len(tree.children) != 0 || tree.indices != "" {
+		t.Errorf("tree is not empty after removing all routes: %+v", tree)
+	}
+	checkPriorities(t, tree)
+
+	// Routes can be registered again after their removal
+	for _, route := range routes {
+		recv := catchPanic(func() {
+			tree.addRoute(route, fakeHandler(route))
+		})
+		if recv != nil {
+			t.Fatalf("panic re-inserting route '%s': %v", route, recv)
+		}
+	}
+	checkRequests(t, tree, testRequests{
+		{"/", false, "/", nil},
+		{"/doc/code", false, "/doc/code", nil},
+		{"/search/gopher", false, "/search/:query", Params{Param{"query", "gopher"}}},
+		{"/src/some/file.png", false, "/src/*filepath", Params{Param{"filepath", "/some/file.png"}}},
+		{"/user_gopher/profile", false, "/user_:name/profile", Params{Param{"name", "gopher"}}},
+	})
+	checkPriorities(t, tree)
 }
 
 func TestEmptyWildcardName(t *testing.T) {

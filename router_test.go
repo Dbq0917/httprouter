@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -695,5 +696,155 @@ func TestRouterServeFiles(t *testing.T) {
 	router.ServeHTTP(w, r)
 	if !mfs.opened {
 		t.Error("serving file failed")
+	}
+}
+
+func TestRouterRemove(t *testing.T) {
+	router := New()
+
+	var handled string
+	handle := func(id string) Handle {
+		return func(http.ResponseWriter, *http.Request, Params) {
+			handled = id
+		}
+	}
+
+	router.GET("/plugin/a", handle("a"))
+	router.GET("/plugin/b/:name", handle("b"))
+	router.POST("/plugin/a", handle("a-post"))
+	router.GET("/other", handle("other"))
+
+	// Removing routes which were never registered must fail
+	if router.Remove(http.MethodGet, "/plugin/unknown") {
+		t.Error("removal of unregistered path succeeded")
+	}
+	if router.Remove(http.MethodDelete, "/plugin/a") {
+		t.Error("removal of unregistered method succeeded")
+	}
+
+	serve := func(method, path string) int {
+		handled = ""
+		w := httptest.NewRecorder()
+		r, _ := http.NewRequest(method, path, nil)
+		router.ServeHTTP(w, r)
+		return w.Code
+	}
+
+	// Remove a route. Other routes with a common prefix and other methods
+	// for the same path must keep matching.
+	if !router.Remove(http.MethodGet, "/plugin/a") {
+		t.Fatal("removal of GET /plugin/a failed")
+	}
+	// POST is still registered for this path, so the router answers 405
+	if code := serve(http.MethodGet, "/plugin/a"); code != http.StatusMethodNotAllowed {
+		t.Errorf("GET /plugin/a after removal: got status %d, want %d", code, http.StatusMethodNotAllowed)
+	}
+	if code := serve(http.MethodPost, "/plugin/a"); code != http.StatusOK || handled != "a-post" {
+		t.Errorf("POST /plugin/a after removal: got status %d, handled '%s'", code, handled)
+	}
+	if code := serve(http.MethodGet, "/plugin/b/x"); code != http.StatusOK || handled != "b" {
+		t.Errorf("GET /plugin/b/x after removal: got status %d, handled '%s'", code, handled)
+	}
+	if code := serve(http.MethodGet, "/other"); code != http.StatusOK || handled != "other" {
+		t.Errorf("GET /other after removal: got status %d, handled '%s'", code, handled)
+	}
+
+	// The removed route can be registered again
+	router.GET("/plugin/a", handle("a"))
+	if code := serve(http.MethodGet, "/plugin/a"); code != http.StatusOK || handled != "a" {
+		t.Errorf("GET /plugin/a after re-registration: got status %d, handled '%s'", code, handled)
+	}
+
+	// Remove a route with a named parameter
+	if !router.Remove(http.MethodGet, "/plugin/b/:name") {
+		t.Fatal("removal of GET /plugin/b/:name failed")
+	}
+	if code := serve(http.MethodGet, "/plugin/b/x"); code != http.StatusNotFound {
+		t.Errorf("GET /plugin/b/x after removal: got status %d, want %d", code, http.StatusNotFound)
+	}
+
+	// Drop the remaining GET routes. The whole GET tree must go away,
+	// while the POST tree stays.
+	router.Remove(http.MethodGet, "/plugin/a")
+	router.Remove(http.MethodGet, "/other")
+	if _, _, _ = router.Lookup(http.MethodGet, "/other"); router.trees[http.MethodGet] != nil {
+		t.Error("GET tree still present after removing all GET routes")
+	}
+	if code := serve(http.MethodPost, "/plugin/a"); code != http.StatusOK || handled != "a-post" {
+		t.Errorf("POST /plugin/a after GET removals: got status %d, handled '%s'", code, handled)
+	}
+}
+
+func TestRouterDuplicateRegistration(t *testing.T) {
+	router := New()
+
+	var handled string
+	router.GET("/dup", func(http.ResponseWriter, *http.Request, Params) {
+		handled = "first"
+	})
+
+	// Re-registering the same method and path must not panic, the handle
+	// is replaced
+	recv := catchPanic(func() {
+		router.GET("/dup", func(http.ResponseWriter, *http.Request, Params) {
+			handled = "second"
+		})
+	})
+	if recv != nil {
+		t.Fatalf("panic while re-registering path: %v", recv)
+	}
+
+	w := new(mockResponseWriter)
+	r, _ := http.NewRequest(http.MethodGet, "/dup", nil)
+	router.ServeHTTP(w, r)
+	if handled != "second" {
+		t.Errorf("duplicate registration did not replace handle, handled '%s'", handled)
+	}
+}
+
+func TestRouterConcurrentRemoveAndServe(t *testing.T) {
+	router := New()
+
+	handle := func(http.ResponseWriter, *http.Request, Params) {}
+	router.GET("/plugin/:name", handle)
+	router.GET("/static", handle)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				for _, path := range []string{"/plugin/x", "/static", "/gone"} {
+					r, _ := http.NewRequest(http.MethodGet, path, nil)
+					router.ServeHTTP(httptest.NewRecorder(), r)
+				}
+				router.Lookup(http.MethodGet, "/plugin/x")
+			}
+		}()
+	}
+
+	// Concurrently remove and re-register routes, as it happens when
+	// plugins are unloaded and reloaded
+	for i := 0; i < 100; i++ {
+		router.Remove(http.MethodGet, "/plugin/:name")
+		router.GET("/plugin/:name", handle)
+	}
+
+	close(stop)
+	wg.Wait()
+
+	// The route must be present and working after the dust settles
+	w := httptest.NewRecorder()
+	r, _ := http.NewRequest(http.MethodGet, "/plugin/x", nil)
+	router.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Errorf("GET /plugin/x: got status %d, want %d", w.Code, http.StatusOK)
 	}
 }
