@@ -357,6 +357,52 @@ func TestRouterOPTIONS(t *testing.T) {
 	}
 }
 
+func TestRouterMiddleware(t *testing.T) {
+	router := New()
+
+	var calls []string
+	router.Use(func(next Handle) Handle {
+		return func(w http.ResponseWriter, r *http.Request, ps Params) {
+			calls = append(calls, "global:"+ps.ByName("id"))
+			next(w, r, ps)
+		}
+	})
+	middleware := func(next Handle) Handle {
+		return func(w http.ResponseWriter, r *http.Request, ps Params) {
+			calls = append(calls, "local:"+ps.ByName("id"))
+			next(w, r, ps)
+		}
+	}
+
+	router.POST("/path/:id", func(_ http.ResponseWriter, _ *http.Request, _ Params) {
+		calls = append(calls, "handler")
+	}, middleware)
+
+	check := func(method, path string, code int) {
+		t.Helper()
+		calls = nil
+		r, _ := http.NewRequest(method, path, nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != code {
+			t.Errorf("%s %s: got status %d, want %d", method, path, w.Code, code)
+		}
+		if len(calls) < 2 || calls[0] != "global:x" || calls[1] != "local:x" {
+			t.Errorf("%s %s: middleware did not see Params: %v", method, path, calls)
+		}
+	}
+
+	// A matched route runs its middleware with the route Params.
+	check(http.MethodPost, "/path/x", http.StatusOK)
+
+	// Automatic OPTIONS and 405 responses use the candidate route's chain.
+	check(http.MethodOptions, "/path/x", http.StatusOK)
+	check(http.MethodGet, "/path/x", http.StatusMethodNotAllowed)
+
+	// Redirects use the target route's chain and Params as well.
+	check(http.MethodPost, "/path/x/", http.StatusPermanentRedirect)
+}
+
 func TestRouterNotAllowed(t *testing.T) {
 	handlerFunc := func(_ http.ResponseWriter, _ *http.Request, _ Params) {}
 

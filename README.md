@@ -171,6 +171,17 @@ router.GlobalOPTIONS = http.HandlerFunc(func(w http.ResponseWriter, r *http.Requ
 
 This package just provides a very efficient request router with a few extra features. The router is just a [`http.Handler`](https://golang.org/pkg/net/http/#Handler), you can chain any http.Handler compatible middleware before the router, for example the [Gorilla handlers](http://www.gorillatoolkit.org/pkg/handlers). Or you could [just write your own](https://justinas.org/writing-http-middleware-in-go/), it's very easy!
 
+Routes can also carry middleware which receives the route's `Params`. Middleware
+passed to `Handle` (or one of the method shortcuts) runs after middleware added
+with `Use` or `With`, and it is also used for automatic OPTIONS, 405 and
+redirect responses:
+
+```go
+router := httprouter.New()
+router.Use(logRequest)
+router.GET("/users/:id", showUser, checkQuota)
+```
+
 Alternatively, you could try [a web framework based on HttpRouter](#web-frameworks-based-on-httprouter).
 
 ### Multi-domain / Sub-domains

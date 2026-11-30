@@ -79,6 +79,7 @@ type node struct {
 	priority  uint32
 	children  []*node
 	handle    Handle
+	route     *route
 }
 
 // Increments priority of the given child and reorders if necessary
@@ -107,12 +108,18 @@ func (n *node) incrementChildPrio(pos int) int {
 // addRoute adds a node with the given handle to the path.
 // Not concurrency-safe!
 func (n *node) addRoute(path string, handle Handle) {
+	n.addRouteRoute(path, handle, nil)
+}
+
+// addRouteRoute adds a node with the given handle and route to the path.
+// Not concurrency-safe!
+func (n *node) addRouteRoute(path string, handle Handle, route *route) {
 	fullPath := path
 	n.priority++
 
 	// Empty tree
 	if n.path == "" && n.indices == "" {
-		n.insertChild(path, fullPath, handle)
+		n.insertChild(path, fullPath, handle, route)
 		n.nType = root
 		return
 	}
@@ -133,6 +140,7 @@ walk:
 				indices:   n.indices,
 				children:  n.children,
 				handle:    n.handle,
+				route:     n.route,
 				priority:  n.priority - 1,
 			}
 
@@ -141,6 +149,7 @@ walk:
 			n.indices = string([]byte{n.path[i]})
 			n.path = path[:i]
 			n.handle = nil
+			n.route = nil
 			n.wildChild = false
 		}
 
@@ -201,7 +210,7 @@ walk:
 				n.incrementChildPrio(len(n.indices) - 1)
 				n = child
 			}
-			n.insertChild(path, fullPath, handle)
+			n.insertChild(path, fullPath, handle, route)
 			return
 		}
 
@@ -210,11 +219,12 @@ walk:
 			panic("a handle is already registered for path '" + fullPath + "'")
 		}
 		n.handle = handle
+		n.route = route
 		return
 	}
 }
 
-func (n *node) insertChild(path, fullPath string, handle Handle) {
+func (n *node) insertChild(path, fullPath string, handle Handle, route *route) {
 	for {
 		// Find prefix until first wildcard
 		wildcard, i, valid := findWildcard(path)
@@ -271,6 +281,7 @@ func (n *node) insertChild(path, fullPath string, handle Handle) {
 
 			// Otherwise we're done. Insert the handle in the new leaf
 			n.handle = handle
+			n.route = route
 			return
 		}
 
@@ -306,6 +317,7 @@ func (n *node) insertChild(path, fullPath string, handle Handle) {
 			path:     path[i:],
 			nType:    catchAll,
 			handle:   handle,
+			route:    route,
 			priority: 1,
 		}
 		n.children = []*node{child}
@@ -316,6 +328,7 @@ func (n *node) insertChild(path, fullPath string, handle Handle) {
 	// If no wildcard was found, simply insert the path and handle
 	n.path = path
 	n.handle = handle
+	n.route = route
 }
 
 // Returns the handle registered with the given path (key). The values of
@@ -324,6 +337,17 @@ func (n *node) insertChild(path, fullPath string, handle Handle) {
 // made if a handle exists with an extra (without the) trailing slash for the
 // given path.
 func (n *node) getValue(path string, params func() *Params) (handle Handle, ps *Params, tsr bool) {
+	handle, _, ps, tsr = n.lookup(path, params)
+	return
+}
+
+// getRoute returns the route registered with the given path.
+func (n *node) getRoute(path string, params func() *Params) (rt *route, ps *Params, tsr bool) {
+	_, rt, ps, tsr = n.lookup(path, params)
+	return
+}
+
+func (n *node) lookup(path string, params func() *Params) (handle Handle, rt *route, ps *Params, tsr bool) {
 walk: // Outer loop for walking the tree
 	for {
 		prefix := n.path
@@ -387,7 +411,8 @@ walk: // Outer loop for walking the tree
 						return
 					}
 
-					if handle = n.handle; handle != nil {
+					handle, rt = n.handle, n.route
+					if handle != nil {
 						return
 					} else if len(n.children) == 1 {
 						// No handle found. Check if a handle for this path + a
@@ -413,7 +438,7 @@ walk: // Outer loop for walking the tree
 						}
 					}
 
-					handle = n.handle
+					handle, rt = n.handle, n.route
 					return
 
 				default:
@@ -423,7 +448,8 @@ walk: // Outer loop for walking the tree
 		} else if path == prefix {
 			// We should have reached the node containing the handle.
 			// Check if this node has a handle registered.
-			if handle = n.handle; handle != nil {
+			handle, rt = n.handle, n.route
+			if handle != nil {
 				return
 			}
 
